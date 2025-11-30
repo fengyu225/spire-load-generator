@@ -1,0 +1,9 @@
+.idea/
+load-test-tokens-temp/
+tokens/
+bootstrap.crt
+spire/vault/certs/ca.crt
+spire/vault/certs/client.crt
+spire/vault/certs/client.csr
+spire/vault/certs/client.key
+spire/vault/vault-certs-secret.yaml

@@ -1,0 +1,106 @@
+version: '3.8'
+
+services:
+  # Primary PostgreSQL
+  postgres:
+    image: postgres:15-alpine
+    container_name: spire-db-primary
+    environment:
+      POSTGRES_DB: spire-db
+      POSTGRES_USER: spire
+      POSTGRES_PASSWORD: password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_primary_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./primary-init.sh:/docker-entrypoint-initdb.d/02-primary-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spire -d spire-db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - db-network
+      - kind
+    command: |
+      postgres 
+      -c wal_level=replica 
+      -c hot_standby=on 
+      -c max_wal_senders=10 
+      -c max_replication_slots=10 
+      -c wal_keep_size=256MB
+      -c shared_preload_libraries='pg_stat_statements'
+      -c log_statement='all'
+      -c log_replication_commands=on
+
+  # Read Replica 1 - STANDARD (No Delay)
+  postgres-replica1:
+    image: postgres:15-alpine
+    container_name: spire-db-replica1
+    environment:
+      POSTGRES_USER: spire
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: spire-db
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_replica1_data:/var/lib/postgresql/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - db-network
+      - kind
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U spire -d spire-db || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      "
+      if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+        echo 'Initializing replica from primary...'
+      
+        # Wait for primary to be ready with the specific slot
+        until PGPASSWORD=password psql -h postgres -U spire -d spire-db -c \"SELECT slot_name FROM pg_replication_slots WHERE slot_name='replica_slot_1'\" 2>/dev/null | grep -q replica_slot_1; do
+          echo 'Waiting for primary replication slot 1...'
+          sleep 2
+        done
+      
+        # Perform base backup
+        PGPASSWORD=password pg_basebackup -h postgres -D /var/lib/postgresql/data -U replicator -v -P -X stream -c fast -S replica_slot_1
+      
+        # Configure standard replication (No Delay)
+        cat > /var/lib/postgresql/data/postgresql.auto.conf << 'EOCONF'
+      primary_conninfo = 'host=postgres port=5432 user=replicator password=password application_name=postgres-replica1'
+      primary_slot_name = 'replica_slot_1'
+      hot_standby = on
+      # Logging configs
+      log_statement = 'all'
+      log_min_duration_statement = 0
+      shared_preload_libraries = 'pg_stat_statements'
+      EOCONF
+      
+        touch /var/lib/postgresql/data/standby.signal
+        chown -R postgres:postgres /var/lib/postgresql/data
+        chmod 700 /var/lib/postgresql/data
+      
+        echo 'Replica 1 initialized successfully'
+      fi
+      
+      exec su-exec postgres postgres
+      "
+
+networks:
+  db-network:
+    name: db-network
+  kind:
+    external: true
+    name: "kind"
+
+volumes:
+  postgres_primary_data:
+  postgres_replica1_data:
